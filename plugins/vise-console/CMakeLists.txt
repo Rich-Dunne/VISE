@@ -17,14 +17,14 @@ set_target_properties(vise_console_engine PROPERTIES POSITION_INDEPENDENT_CODE O
 console_target(vise_console_engine)
 
 if(VISE_BUILD_PLUGINS)
-    add_library(vise_console_asi SHARED src/plugin.cpp)
+    add_library(vise_console_asi SHARED src/plugin.cpp src/input_hold.cpp)
     console_target(vise_console_asi)
     target_link_libraries(vise_console_asi PRIVATE vise_console_engine)
     set_target_properties(vise_console_asi PROPERTIES PREFIX "" OUTPUT_NAME "vise-console" SUFFIX ".asi")
 endif()
 
 if(BUILD_TESTING)
-    add_executable(vise_console_tests tests/console_tests.cpp src/plugin.cpp)
+    add_executable(vise_console_tests tests/console_tests.cpp src/plugin.cpp src/input_hold.cpp)
     console_target(vise_console_tests)
     target_link_libraries(vise_console_tests PRIVATE vise_console_engine)
     add_test(NAME vise.offline.console_unit COMMAND vise_console_tests

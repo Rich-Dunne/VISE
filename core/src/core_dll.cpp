@@ -122,6 +122,15 @@ std::mutex g_core_dispatch_mutex{};
 std::mutex g_active_core_mutex{};
 vise::offline::Core* g_active_core = nullptr;
 std::atomic<bool> g_external_menu_open{false};
+// Counted claims from overlays other than the menu (vise_core_claim_menu_open), so a
+// closed menu reporting false every frame does not end another overlay's capture.
+std::atomic<int32_t> g_menu_claims{0};
+
+bool effective_menu_open() noexcept
+{
+    return g_external_menu_open.load(std::memory_order_acquire) ||
+           g_menu_claims.load(std::memory_order_acquire) > 0;
+}
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 std::mutex g_active_overlay_mutex{};
 vise::core::Dx12ImGuiOverlay* g_active_dx12_overlay = nullptr;
@@ -5099,7 +5108,7 @@ private:
                                   match->identity.coff_timestamp, matched_profile->build);
             // This core runs inside the game it matched, so plugins may hook it.
             core.set_hooks_enabled(true);
-            core.set_menu_open(g_external_menu_open.load(std::memory_order_acquire));
+            core.set_menu_open(effective_menu_open());
             struct ActiveCoreGuard {
                 explicit ActiveCoreGuard(vise::offline::Core* ptr) noexcept
                 {
@@ -5124,6 +5133,7 @@ private:
                     std::lock_guard<std::mutex> lk(g_active_core_mutex);
                     g_active_core = nullptr;
                     g_external_menu_open.store(false, std::memory_order_release);
+                    g_menu_claims.store(0, std::memory_order_release);
                 }
             } active_core_guard(&core);
             struct PauseMenuBridgeGuard {
@@ -5881,11 +5891,23 @@ VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api
 
 VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
 {
-    const bool is_open = (open != 0);
-    g_external_menu_open.store(is_open, std::memory_order_release);
+    g_external_menu_open.store(open != 0, std::memory_order_release);
     std::lock_guard<std::mutex> lk(g_active_core_mutex);
     if (g_active_core != nullptr)
-        g_active_core->set_menu_open(is_open);
+        g_active_core->set_menu_open(effective_menu_open());
+}
+
+VISE_CORE_API void VISE_CALL vise_core_claim_menu_open(int32_t claim)
+{
+    std::lock_guard<std::mutex> lk(g_active_core_mutex);
+    int32_t claims = g_menu_claims.load(std::memory_order_acquire);
+    if (claim != 0)
+        ++claims;
+    else if (claims > 0)
+        --claims;
+    g_menu_claims.store(claims, std::memory_order_release);
+    if (g_active_core != nullptr)
+        g_active_core->set_menu_open(effective_menu_open());
 }
 
 } // extern "C"

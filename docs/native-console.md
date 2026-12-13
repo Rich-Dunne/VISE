@@ -7,8 +7,40 @@ the companion map first, then other native maps. Without a map, use raw hashes.
 
 Press **~** (the backtick key, `VK_OEM_3`) to toggle. **Esc** closes. Type using
 US key positions and Shift. **Tab** cycles native names, **Enter** queues a line,
-**Up/Down** recall 64 commands and **Page Up/Down** scroll the output. Keyboard
-callbacks observe input, so the game may also respond to those keys.
+**Up/Down** recall 64 commands and **Page Up/Down** scroll the output.
+
+While the console is open it holds the game's input. VISE swallows the keys it
+types with, `is_menu_open` reports `1` (so `vise-mnk` stops turning keys and
+the mouse into pad input; the console adds a claim through
+`vise_core_claim_menu_open`, counted alongside the menu's own state), the `xinput1_4` proxy hides the controller from the
+game (through a counted `vise_xinput_claim_suppress` claim, so the menu's own
+mask does not cancel it), and gameplay control actions are disabled. Runners that read the keyboard
+and mouse themselves (Vodka polls `GetAsyncKeyState` and reads the mouse as raw
+input) are held too: the runner executable's own `GetAsyncKeyState`,
+`GetKeyState`, `GetKeyboardState` and `GetRawInputData` imports report no keys,
+buttons or mouse motion, and mouse button and wheel messages for the game
+window are dropped. Runners that read controllers through their own SDL3
+(LarpCity, Vodka) see every gamepad at rest, including pads connected while
+the console is open: SDL3 routes each export through its dynamic-API jump
+table, and the console points the `SDL_GetGamepadButton` and
+`SDL_GetGamepadAxis` entries at filters that report rest to calls from the
+runner executable and pass every other caller through. SDL's mappings are not
+touched, so VISE plugins that read the same pads (`vise-menu`) keep working.
+SDL3 is kept loaded once filtered. An SDL3 built without its dynamic API is
+left alone. VISE and its plugins
+still read real keyboard and mouse input.
+
+PlayStation pads that a runner reads directly over HID (ReVIctory; LarpCity
+and Vodka without SDL3) read at rest too: the runner executable's `ReadFile`,
+`GetOverlappedResult` and `GetOverlappedResultEx` imports rewrite DualSense and
+DualShock 4 input reports (USB and Bluetooth, with the Bluetooth CRC kept
+valid) to centred sticks, released triggers and no buttons. Other devices'
+reads are untouched. Input is released once the key
+that closed the console is up. If another VISE menu already held input when the
+console opened, the console leaves that menu's state alone.
+
+The console draws its own pointer. Drag the bottom edge to resize the console
+between 20% and 95% of the screen height.
 
 ## Calling natives
 
@@ -66,11 +98,13 @@ the last 16 KB.
 - Optional `plugins/vise-console.ini` defaults follow. Set `log_calls=0` to stop
   appending commands, results and dumps to `vise_console.log` beside the
   `plugins/` directory. Set `show_log=0` to start with host log lines hidden.
-  The output limit is 1–256 lines.
+  `height_percent` sets the starting height (20–95). The output limit is
+  1–256 lines.
 
 ```ini
 toggle_vk=0xC0
 log_calls=1
 show_log=1
+height_percent=42
 max_output_lines=256
 ```

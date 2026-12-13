@@ -104,6 +104,12 @@ RealXInput g_real_xinput{};
 std::atomic<bool> g_detaching{false};
 std::atomic<std::uint16_t> g_suppress_button_mask{0u};
 std::atomic<std::uint32_t> g_suppress_epoch{0u};
+// g_suppress_button_mask is the effective mask: the mask last set through
+// vise_xinput_set_suppress_mask (the menu's), plus every button while any
+// overlay holds a vise_xinput_claim_suppress claim. Guarded by g_suppress_lock.
+SRWLOCK g_suppress_lock = SRWLOCK_INIT;
+std::uint16_t g_owner_suppress_mask = 0u;
+std::int32_t g_full_suppress_claims = 0;
 std::atomic<bool> g_xinput_enabled{true};
 std::atomic<std::uint32_t> g_enable_epoch{0u};
 std::atomic<HMODULE> g_core_module{nullptr};
@@ -632,12 +638,37 @@ DWORD WINAPI vise_proxy_XInputGetCapabilitiesEx(DWORD dwReserved, DWORD dwUserIn
     return g_real_xinput.get_capabilities_ex(dwReserved, dwUserIndex, dwFlags, pCapabilities);
 }
 
-void WINAPI vise_proxy_set_suppress_mask(std::uint16_t mask)
+// Caller holds g_suppress_lock exclusively.
+static void publish_suppress_mask_locked() noexcept
 {
+    const auto mask = static_cast<std::uint16_t>(
+        g_owner_suppress_mask | (g_full_suppress_claims > 0 ? kSuppressAllMask : 0u));
     const std::uint16_t prev = g_suppress_button_mask.exchange(mask, std::memory_order_acq_rel);
     if (prev != mask) {
         g_suppress_epoch.fetch_add(1u, std::memory_order_release);
     }
+}
+
+void WINAPI vise_proxy_set_suppress_mask(std::uint16_t mask)
+{
+    AcquireSRWLockExclusive(&g_suppress_lock);
+    g_owner_suppress_mask = mask;
+    publish_suppress_mask_locked();
+    ReleaseSRWLockExclusive(&g_suppress_lock);
+}
+
+// Adds (claim != 0) or drops (claim == 0) one counted claim to suppress every
+// button, stick and trigger, independent of the mask set above.
+void WINAPI vise_proxy_claim_suppress(std::int32_t claim)
+{
+    AcquireSRWLockExclusive(&g_suppress_lock);
+    if (claim != 0) {
+        ++g_full_suppress_claims;
+    } else if (g_full_suppress_claims > 0) {
+        --g_full_suppress_claims;
+    }
+    publish_suppress_mask_locked();
+    ReleaseSRWLockExclusive(&g_suppress_lock);
 }
 
 std::uint32_t __cdecl vise_proxy_get_suppress_mask(void)

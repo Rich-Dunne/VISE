@@ -1,4 +1,5 @@
 #include "console_engine.hpp"
+#include "input_hold.hpp"
 #include "log_file.hpp"
 
 #include <algorithm>
@@ -23,6 +24,7 @@ struct Settings {
     bool log = true;
     bool show_log = true;
     size_t lines = 256;
+    float height = 0.42f;
 };
 
 bool enabled(const std::string& value)
@@ -74,6 +76,8 @@ Settings settings(const fs::path& file)
                 config.toggle = static_cast<uint32_t>(n);
             if (key == "max_output_lines")
                 config.lines = n;
+            if (key == "height_percent" && n >= 20 && n <= 95)
+                config.height = static_cast<float>(n) / 100.0f;
         } catch (const std::exception&) {
             // Ignore malformed settings independently.
         }
@@ -142,10 +146,106 @@ char translate(uint32_t vk, bool shift)
         return (shift ? "{|}\"" : "[\\]'")[vk - VK_OEM_4];
     return 0;
 }
+
+template <class Fn>
+Fn exported(const wchar_t* module, const char* name)
+{
+    HMODULE handle = ::GetModuleHandleW(module);
+    return handle ? reinterpret_cast<Fn>(reinterpret_cast<void*>(::GetProcAddress(handle, name))) : nullptr;
+}
+
+bool keyDown(uint32_t vk)
+{
+    return vk && (::GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
+}
+
+struct Mouse {
+    bool inside = false, down = false;
+    float x = 0, y = 0;
+};
+
+// The pointer in viewport pixels while the game window has focus.
+Mouse readMouse(float width, float height)
+{
+    Mouse mouse;
+    HWND window = ::GetForegroundWindow();
+    DWORD pid = 0;
+    if (!window || (::GetWindowThreadProcessId(window, &pid), pid != ::GetCurrentProcessId()))
+        return mouse;
+    POINT point{};
+    RECT client{};
+    if (!::GetCursorPos(&point) || !::ScreenToClient(window, &point) || !::GetClientRect(window, &client) ||
+        client.right <= 0 || client.bottom <= 0)
+        return mouse;
+    mouse.x = static_cast<float>(point.x) * width / static_cast<float>(client.right);
+    mouse.y = static_cast<float>(point.y) * height / static_cast<float>(client.bottom);
+    mouse.inside = mouse.x >= 0 && mouse.y >= 0 && mouse.x < width && mouse.y < height;
+    mouse.down = keyDown(::GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON);
+    return mouse;
+}
 #else
 constexpr std::nullptr_t readMemory = nullptr;
 constexpr std::nullptr_t moduleBase = nullptr;
+bool keyDown(uint32_t) { return false; }
+struct Mouse {
+    bool inside = false, down = false;
+    float x = 0, y = 0;
+};
+Mouse readMouse(float, float) { return {}; }
 #endif
+
+// While the console is open it owns the game's input: VISE swallows the keys it
+// types with, every plugin sees is_menu_open (vise-mnk stops turning keys and the
+// mouse into pad input), and the xinput1_4 proxy hides the controller from the game.
+class GameInput {
+public:
+    GameInput()
+    {
+#ifdef _WIN32
+        capture_ = exported<Toggle>(L"vise_core.dll", "vise_core_set_input_capture");
+        claim_ = exported<MenuOpen>(L"vise_core.dll", "vise_core_claim_menu_open");
+        if (!claim_) // Older cores: one shared flag.
+            menu_ = exported<MenuOpen>(L"vise_core.dll", "vise_core_set_menu_open");
+        suppress_ = exported<Claim>(L"xinput1_4.dll", "vise_xinput_claim_suppress");
+        if (!suppress_) // Older proxies: one shared mask.
+            pad_ = exported<PadMask>(L"xinput1_4.dll", "vise_xinput_set_suppress_mask");
+#endif
+    }
+
+    // shared: another VISE menu already holds input, so leave its state alone.
+    void hold(bool on, bool shared) const
+    {
+        if (capture_)
+            capture_(on ? 1 : 0);
+        // Counted claims combine with the menu's own state, so they are always ours to add.
+        if (claim_)
+            claim_(on ? 1 : 0);
+        if (suppress_)
+            suppress_(on ? 1 : 0);
+        if (shared)
+            return;
+        if (menu_)
+            menu_(on ? 1 : 0);
+        if (pad_)
+            pad_(on ? 0xFFFFu : 0u);
+    }
+
+private:
+    using Toggle = void (VISE_CALL *)(int);
+    using MenuOpen = void (VISE_CALL *)(int32_t);
+#ifdef _WIN32
+    using PadMask = void (WINAPI *)(uint16_t);
+    using Claim = void (WINAPI *)(int32_t);
+#else
+    using PadMask = void (*)(uint16_t);
+    using Claim = void (*)(int32_t);
+#endif
+    Toggle capture_ = nullptr;
+    MenuOpen claim_ = nullptr;
+    MenuOpen menu_ = nullptr;
+    Claim suppress_ = nullptr;
+    PadMask pad_ = nullptr;
+};
 
 struct State {
     vise::Host host;
@@ -160,6 +260,13 @@ struct State {
     bool host_log = false;
     std::optional<LogFile> log_file;
     double log_poll = 0;
+    GameInput game;
+    vise::console::InputHold runner_input; // For runners that read input themselves.
+    bool captured = false, shared = false;
+    uint32_t release_vk = 0;
+    vise::console::Resize resize; // Overlay thread only.
+    uint64_t closes = 0;          // Editor lock.
+    uint64_t closes_seen = 0;     // Overlay thread only, read with the editor lock.
 
     State(vise::Host api, Settings prefs)
         : host(api), config(prefs), engine([api](uint64_t hash, vise::NativeCall& args) {
@@ -167,6 +274,7 @@ struct State {
           }, readMemory, moduleBase, prefs.lines)
     {
         engine.show_log(prefs.show_log);
+        resize.height = prefs.height;
     }
 
     static void VISE_CALL onLogLine(void* user, uint64_t, vise_log_level_t level,
@@ -194,18 +302,33 @@ struct State {
         completion.update(engine.catalog, input);
     }
 
-    void setOpen(bool next)
+    // Editor lock held. Closing keeps input held until the key that closed the
+    // console is released, so its key-up and held state never reach the game.
+    void setOpen(bool next, uint32_t vk = 0)
     {
         if (open == next)
             return;
         open = next;
-#ifdef _WIN32
-        using SetCaptureFn = void (VISE_CALL *)(int);
-        if (HMODULE core = ::GetModuleHandleW(L"vise_core.dll")) {
-            if (auto fn = reinterpret_cast<SetCaptureFn>(::GetProcAddress(core, "vise_core_set_input_capture")))
-                fn(open ? 1 : 0);
+        release_vk = next ? 0 : vk;
+        if (!next)
+            ++closes; // The overlay ends any resize drag, even if reopened before it draws.
+        if (next && !captured) {
+            shared = host.is_menu_open();
+            game.hold(true, shared);
+            runner_input.set(true);
+            captured = true;
         }
-#endif
+        releaseInput();
+    }
+
+    // Editor lock held.
+    void releaseInput(bool now = false)
+    {
+        if (open || !captured || (!now && keyDown(release_vk)))
+            return;
+        game.hold(false, shared);
+        runner_input.set(false);
+        captured = false;
     }
 
     void unregister()
@@ -213,6 +336,7 @@ struct State {
         {
             std::lock_guard lock(editor);
             setOpen(false);
+            releaseInput(true);
         }
         if (key.id)
             host.unregister_key(key);
@@ -285,12 +409,13 @@ void VISE_CALL onTick(void*, double dt) try
 {
     if (auto state = current()) {
         state->pollLog(dt);
-        bool is_open = false;
+        bool holding = false;
         {
             std::lock_guard lock(state->editor);
-            is_open = state->open;
+            state->releaseInput();
+            holding = state->captured;
         }
-        if (is_open)
+        if (holding)
             disableGameControlsWhileOpen(state->host);
         state->engine.drain();
     }
@@ -304,14 +429,14 @@ void VISE_CALL onKey(void*, uint32_t vk, int32_t down, uint32_t mods) try
     std::lock_guard lock(s->editor);
     if (vk == s->config.toggle) {
         if (!(mods & VISE_KEY_MOD_REPEAT))
-            s->setOpen(!s->open);
+            s->setOpen(!s->open, vk);
         return;
     }
 #ifdef _WIN32
     if (!s->open || (mods & (VISE_KEY_MOD_CTRL | VISE_KEY_MOD_ALT)))
         return;
     switch (vk) {
-    case VK_ESCAPE: s->setOpen(false); break;
+    case VK_ESCAPE: s->setOpen(false, vk); break;
     case VK_RETURN:
         s->engine.submit(s->input);
         s->edit({});
@@ -341,14 +466,24 @@ void VISE_CALL onHud(void*, const vise_draw_api_v1* d) try
     std::vector<std::string> suggestions;
     {
         std::lock_guard lock(s->editor);
-        if (!s->open)
+        if (s->closes != s->closes_seen) {
+            s->closes_seen = s->closes;
+            s->resize.cancel();
+        }
+        if (!s->open) {
+            s->resize.cancel(); // Overlay thread, like every other use of resize.
             return;
+        }
         input = s->input;
         const auto& matches = s->completion.matches;
         for (size_t i = 0; i < std::min<size_t>(4, matches.size()); ++i)
             suggestions.push_back(matches[(s->completion.next + i) % matches.size()]);
     }
-    const float w = d->viewport_width, h = d->viewport_height * 0.42f;
+    const float w = d->viewport_width;
+    const Mouse mouse = readMouse(w, d->viewport_height);
+    const bool grip = s->resize.update(mouse.inside || s->resize.dragging ? mouse.y : -1e6f,
+                                       mouse.down, d->viewport_height);
+    const float h = d->viewport_height * s->resize.height;
     if (w < 180 || h < 90)
         return;
     struct Color { float r, g, b; };
@@ -386,7 +521,7 @@ void VISE_CALL onHud(void*, const vise_draw_api_v1* d) try
     for (auto it = lines.rbegin(); it != lines.rend(); ++it, y -= 19)
         text(16, y, *it, color(*it));
     d->draw_rect(d->ctx, 0, h - 32, w, 32, .07f, .09f, .14f, 1, 0);
-    d->draw_rect(d->ctx, 0, h - 2, w, 2, mint.r, mint.g, mint.b, 1, 0);
+    d->draw_rect(d->ctx, 0, h - (grip ? 4.0f : 2.0f), w, grip ? 6.0f : 2.0f, mint.r, mint.g, mint.b, 1, 0);
     text(16, h - 25, ">", mint);
     std::string_view tail(input);
     while (!tail.empty() && width(tail) > w - 52)
@@ -402,6 +537,27 @@ void VISE_CALL onHud(void*, const vise_draw_api_v1* d) try
         for (const auto& match : suggestions) {
             text(left + 10, y, match, &match == &suggestions.front() ? mint : white);
             y += 20;
+        }
+    }
+    if (mouse.inside && d->draw_line) {
+        // The game hides the system pointer, so draw one: a resize arrow over the edge.
+        const float x = mouse.x, my = mouse.y;
+        auto line = [d](float x1, float y1, float x2, float y2, Color c, float t) {
+            d->draw_line(d->ctx, x1, y1, x2, y2, c.r, c.g, c.b, 1, t);
+        };
+        for (const auto& [c, t] : {std::pair{Color{0, 0, 0}, 4.f}, std::pair{white, 2.f}}) {
+            if (grip) {
+                line(x, my - 11, x, my + 11, c, t);
+                line(x - 5, my - 6, x, my - 11, c, t);
+                line(x + 5, my - 6, x, my - 11, c, t);
+                line(x - 5, my + 6, x, my + 11, c, t);
+                line(x + 5, my + 6, x, my + 11, c, t);
+            } else {
+                line(x, my, x, my + 16, c, t);
+                line(x, my, x + 11, my + 11, c, t);
+                line(x, my + 16, x + 4, my + 12, c, t);
+                line(x + 4, my + 12, x + 11, my + 11, c, t);
+            }
         }
     }
 } catch (...) {}

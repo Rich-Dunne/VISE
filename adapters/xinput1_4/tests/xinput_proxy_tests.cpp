@@ -74,6 +74,7 @@ using XInputGetBatteryFn = DWORD(WINAPI*)(DWORD, BYTE, void*);
 using XInputGetKeystrokeFn = DWORD(WINAPI*)(DWORD, DWORD, void*);
 using XInputGetAudioDeviceIdsFn = DWORD(WINAPI*)(DWORD, LPWSTR, UINT*, LPWSTR, UINT*);
 using SetSuppressMaskFn = void(WINAPI*)(std::uint16_t);
+using ClaimSuppressFn = void(WINAPI*)(std::int32_t);
 using GetSuppressMaskFn = std::uint32_t(__cdecl*)(void);
 using GetRawStateFn = DWORD(WINAPI*)(DWORD, void*);
 using SetVirtualPadFn = void(__cdecl*)(const XInputGamepadRaw*, std::int32_t);
@@ -184,6 +185,7 @@ int main(int argc, char** argv)
     XInputGetAudioDeviceIdsFn get_audio = nullptr;
     SetSuppressMaskFn set_suppress_mask = nullptr;
     GetSuppressMaskFn get_suppress_mask = nullptr;
+    ClaimSuppressFn claim_suppress = nullptr;
     GetRawStateFn get_raw_state = nullptr;
     SetVirtualPadFn set_virtual_pad = nullptr;
     HasPhysicalPadFn has_physical_pad = nullptr;
@@ -199,6 +201,7 @@ int main(int argc, char** argv)
         !resolve_export(proxy.handle, "XInputGetAudioDeviceIds", get_audio) ||
         !resolve_export(proxy.handle, "vise_xinput_set_suppress_mask", set_suppress_mask) ||
         !resolve_export(proxy.handle, "vise_xinput_get_suppress_mask", get_suppress_mask) ||
+        !resolve_export(proxy.handle, "vise_xinput_claim_suppress", claim_suppress) ||
         !resolve_export(proxy.handle, "vise_xinput_get_raw_state", get_raw_state) ||
         !resolve_export(proxy.handle, "vise_xinput_set_virtual_pad", set_virtual_pad) ||
         !resolve_export(proxy.handle, "vise_xinput_has_physical_pad", has_physical_pad) ||
@@ -457,6 +460,27 @@ int main(int argc, char** argv)
         set_suppress_mask(0u);
         if (get_suppress_mask() != 0u)
             return fail("clearing suppress mask must return 0");
+
+        // Counted full-suppression claims combine with the set mask: a menu
+        // writing its own mask every frame does not end another overlay's claim.
+        claim_suppress(1);
+        set_suppress_mask(0u);
+        if (get_suppress_mask() != 0xFFFFu)
+            return fail("a suppress claim must survive set_suppress_mask(0)");
+        claim_suppress(1);
+        claim_suppress(0);
+        if (get_suppress_mask() != 0xFFFFu)
+            return fail("suppress claims must be counted");
+        set_suppress_mask(kMenuSuppressMask);
+        if (get_suppress_mask() != 0xFFFFu)
+            return fail("a held claim must keep full suppression over the set mask");
+        claim_suppress(0);
+        if (get_suppress_mask() != kMenuSuppressMask)
+            return fail("releasing the last claim must leave the set mask");
+        claim_suppress(0); // Extra releases are ignored.
+        set_suppress_mask(0u);
+        if (get_suppress_mask() != 0u)
+            return fail("suppress mask must clear once claims and mask are gone");
 
         // 6. XInputEnable(FALSE) / XInputEnable(TRUE) behavior on virtual pad.
         xinput_enable(FALSE);

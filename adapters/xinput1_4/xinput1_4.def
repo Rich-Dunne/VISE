@@ -11,6 +11,7 @@ EXPORTS
     XInputGetCapabilitiesEx=vise_proxy_XInputGetCapabilitiesEx @108 NONAME
     vise_xinput_set_suppress_mask=vise_proxy_set_suppress_mask
     vise_xinput_get_suppress_mask=vise_proxy_get_suppress_mask
+    vise_xinput_claim_suppress=vise_proxy_claim_suppress
     vise_xinput_get_raw_state=vise_proxy_get_raw_state
     vise_xinput_set_virtual_pad=vise_proxy_set_virtual_pad
     vise_xinput_has_physical_pad=vise_proxy_has_physical_pad

@@ -241,6 +241,21 @@ Engine::Engine(Invoke invoke, Reader read, Module module, size_t limit)
 {
 }
 
+bool Resize::update(float y, bool down, float viewport)
+{
+    if (!(viewport > 0) || !std::isfinite(y))
+        return dragging = was_down = false;
+    const bool hover = std::abs(y - height * viewport) <= grip;
+    if (!down)
+        dragging = false;
+    else if (!was_down && hover)
+        dragging = true; // Only a press that starts on the edge drags it.
+    was_down = down;
+    if (dragging)
+        height = std::clamp(y / viewport, min, max);
+    return hover || dragging;
+}
+
 bool Engine::open_log(const fs::path& file)
 {
     log_.open(file, std::ios::app);

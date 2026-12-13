@@ -42,6 +42,20 @@ struct Completion {
     void cycle(std::string& input);
 };
 
+// Console height, changed by dragging the bottom edge with the mouse. The
+// height is a fraction of the viewport; positions are in viewport pixels.
+struct Resize {
+    static constexpr float min = 0.2f, max = 0.95f, grip = 6.0f;
+    float height = 0.42f;
+    bool dragging = false;
+    bool was_down = false;
+
+    // Returns true while the pointer is over the edge or dragging it.
+    bool update(float y, bool down, float viewport);
+    // While hidden: ends a drag, and a button still down on reopening starts none.
+    void cancel() { dragging = false; was_down = true; }
+};
+
 using Invoke = std::function<vise_status_t(uint64_t, NativeCall&)>;
 using Reader = std::function<bool(uint64_t, std::span<uint8_t>)>;
 using Module = std::function<uint64_t(const std::string&)>;

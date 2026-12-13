@@ -1,4 +1,6 @@
 #include "console_engine.hpp"
+#include "sdl_read_filter.hpp"
+#include "sony_rest.hpp"
 #include "log_file.hpp"
 
 #include <algorithm>
@@ -574,7 +576,102 @@ void fileFollowTests()
     std::filesystem::remove(path);
 }
 
+void resizeTests()
+{
+    Resize r;
+    const float vh = 1000;
+    CHECK(!r.update(100, false, vh));         // Pointer away from the edge at 420.
+    CHECK(r.update(424, false, vh));          // Hovering the edge.
+    CHECK(r.update(424, true, vh) && r.dragging);
+    CHECK(r.update(700, true, vh) && r.height == 0.7f);
+    CHECK(r.update(990, true, vh) && r.height == Resize::max);
+    CHECK(r.update(10, true, vh) && r.height == Resize::min);
+    CHECK(!r.update(600, false, vh) && !r.dragging);
+    // Closing mid-drag ends the drag; a press held through reopening starts none.
+    {
+        Resize closed;
+        CHECK(closed.update(424, true, vh) && closed.dragging);
+        const float kept = closed.height;
+        closed.cancel();
+        CHECK(!closed.dragging);
+        CHECK(!closed.update(800, true, vh) && closed.height == kept);
+        CHECK(!closed.update(800, false, vh) && closed.update(kept * vh, true, vh) && closed.dragging);
+    }
+    // A press that starts elsewhere and moves onto the edge does not drag.
+    CHECK(!r.update(500, true, vh));
+    CHECK(r.update(200, true, vh) && !r.dragging && r.height == Resize::min);
+    CHECK(!r.update(300, false, vh));
+    CHECK(!r.update(200, true, 0) && !r.dragging);
+}
 
+
+void sdlFilterTests()
+{
+    using vise::console::inImage;
+    using vise::console::sdlJumpSlot;
+    // SDL3's exports as built: `jmp qword ptr [rip+disp32]`, REX.W or not.
+    alignas(8) uint8_t image[64]{};
+    const uint8_t rex[] = {0x48, 0xFF, 0x25, 0x19, 0x00, 0x00, 0x00}; // Next at 7, slot at 32.
+    const uint8_t plain[] = {0xFF, 0x25, 0x12, 0x00, 0x00, 0x00};      // Next at 14 (8 + 6), slot at 32.
+    std::memcpy(image, rex, sizeof(rex));
+    std::memcpy(image + 8, plain, sizeof(plain));
+    CHECK(sdlJumpSlot(image) == reinterpret_cast<void**>(image + 32));
+    CHECK(sdlJumpSlot(image + 8) == reinterpret_cast<void**>(image + 32));
+    const uint8_t backwards[] = {0x48, 0xFF, 0x25, 0xF0, 0xFF, 0xFF, 0xFF}; // disp -16.
+    std::memcpy(image + 40, backwards, sizeof(backwards));
+    CHECK(sdlJumpSlot(image + 40) == reinterpret_cast<void**>(image + 47 - 16));
+    const uint8_t cet[] = {0xF3, 0x0F, 0x1E, 0xFA, 0xFF, 0x25, 0x08, 0x00, 0x00, 0x00}; // Next at 34, slot at 42.
+    std::memcpy(image + 24, cet, sizeof(cet));
+    CHECK(sdlJumpSlot(image + 24) == reinterpret_cast<void**>(image + 42));
+    const uint8_t body[] = {0x48, 0x89, 0x5C, 0x24, 0x08}; // A real prologue: not a thunk.
+    std::memcpy(image + 16, body, sizeof(body));
+    CHECK(sdlJumpSlot(image + 16) == nullptr && sdlJumpSlot(nullptr) == nullptr);
+    // Callers are told apart by return address.
+    CHECK(inImage(image + 10, image, sizeof(image)) && !inImage(image + 64, image, sizeof(image)));
+    CHECK(!inImage(image, nullptr, 0));
+}
+
+void sonyRestTests()
+{
+    using vise::console::restSonyReport;
+    using vise::console::sonyCrc32;
+    CHECK(~sonyCrc32(reinterpret_cast<const uint8_t*>("123456789"), 9) == 0xCBF43926u);
+    auto pressed = [](size_t size, uint8_t id) {
+        std::vector<uint8_t> r(size, 0xFF);
+        r[0] = id;
+        return r;
+    };
+    // DualSense USB: sticks 1-4, triggers 5-6, counter 7, buttons 8-10.
+    auto usb = pressed(64, 0x01);
+    CHECK(restSonyReport(usb.data(), usb.size(), true));
+    CHECK((std::vector<uint8_t>(usb.begin(), usb.begin() + 11) ==
+           std::vector<uint8_t>{0x01, 0x80, 0x80, 0x80, 0x80, 0, 0, 0xFF, 0x08, 0, 0}));
+    CHECK(usb[11] == 0xFF); // Motion data and the rest are left alone.
+    // DualShock 4, DualSense short Bluetooth: buttons 5-7 (counter kept), triggers 8-9.
+    for (auto [size, dualsense] : {std::pair<size_t, bool>{64, false}, {78, true}}) {
+        auto r = pressed(size, 0x01);
+        CHECK(restSonyReport(r.data(), r.size(), dualsense));
+        CHECK((std::vector<uint8_t>(r.begin(), r.begin() + 11) ==
+               std::vector<uint8_t>{0x01, 0x80, 0x80, 0x80, 0x80, 0x08, 0, 0xFC, 0, 0, 0xFF}));
+    }
+    // Full Bluetooth reports keep a valid CRC-32 (seeded with 0xA1) in bytes 74-77.
+    for (uint8_t id : {uint8_t{0x31}, uint8_t{0x11}}) {
+        auto r = pressed(78, id);
+        CHECK(restSonyReport(r.data(), r.size(), id == 0x31));
+        const uint8_t prefix = 0xA1;
+        const uint32_t crc = ~sonyCrc32(r.data(), 74, sonyCrc32(&prefix, 1));
+        CHECK(r[74] == (crc & 0xFF) && r[77] == (crc >> 24));
+        const size_t sticks = id == 0x31 ? 2 : 3;
+        CHECK(r[sticks] == 0x80 && r[sticks + 3] == 0x80);
+        CHECK(id == 0x31 ? r[6] == 0 && r[7] == 0 && r[9] == 0x08 && r[11] == 0
+                         : r[7] == 0x08 && r[9] == 0 && r[10] == 0 && r[11] == 0);
+    }
+    auto other = pressed(64, 0x05);
+    CHECK(!restSonyReport(other.data(), other.size(), true) && other[1] == 0xFF);
+    auto shortReport = pressed(10, 0x01);
+    CHECK(!restSonyReport(shortReport.data(), shortReport.size(), false) && shortReport[1] == 0xFF);
+    CHECK(!restSonyReport(nullptr, 64, true));
+}
 } // namespace
 
 int main(int argc, char** argv) try
@@ -588,6 +685,9 @@ int main(int argc, char** argv) try
     engineLogTests();
     hostLogTests();
     fileLogTests();
+    resizeTests();
+    sdlFilterTests();
+    sonyRestTests();
     std::cout << "Console tests passed\n";
     return 0;
 } catch (const std::exception& e) {

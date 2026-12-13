@@ -103,6 +103,11 @@ VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api
 /* Reports whether a VISE overlay/menu is currently open and capturing input. */
 VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open);
 
+/* Adds (claim != 0) or drops (claim == 0) one claim that an overlay other than
+ * the menu is open and capturing input. is_menu_open reports true while the menu
+ * is open or any claim is held, so overlays do not overwrite each other. */
+VISE_CORE_API void VISE_CALL vise_core_claim_menu_open(int32_t claim);
+
 #ifdef __cplusplus
 }
 #endif
