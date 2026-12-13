@@ -2491,6 +2491,200 @@ bool abi_15_pause_menu()
     return true;
 }
 
+
+struct LogCapture {
+    const vise_host_api_v1* host = nullptr;
+    std::vector<uint64_t> sequences;
+    std::vector<vise_log_level_t> levels;
+    std::vector<std::string> lines;
+    bool log_from_callback = false;
+};
+
+LogCapture* log_capture_target;
+
+void VISE_CALL capture_log_line(void* user, uint64_t sequence, vise_log_level_t level,
+                                vise_str_view_t message)
+{
+    auto& capture = *static_cast<LogCapture*>(user);
+    capture.sequences.push_back(sequence);
+    capture.levels.push_back(level);
+    capture.lines.emplace_back(message.data, message.len);
+    if (capture.log_from_callback) {
+        capture.log_from_callback = false;
+        vise::Host(capture.host).log(VISE_LOG_WARN, "logged from read callback");
+    }
+}
+
+vise_status_t VISE_CALL init_log_reader(const vise_host_api_v1* host, vise_plugin_info_v1* info)
+{
+    // Lines the core stored before this plugin loaded are readable during init.
+    log_capture_target->host = host;
+    uint64_t last = 0;
+    const auto status = vise::Host(host).read_log(0, capture_log_line, log_capture_target, &last);
+    if (status != VISE_OK || last != 1u)
+        return VISE_ERR_INTERNAL;
+    return vise::fill_info(info, "log-reader", "1", "test");
+}
+
+struct HistorySink {
+    vise::core::LogHistory* history;
+    static void VISE_CALL write(void* context, vise_log_level_t level,
+                                vise_str_view_t message) noexcept
+    {
+        static_cast<HistorySink*>(context)->history->append(
+            level, std::string_view(message.data, message.len));
+    }
+};
+
+bool abi_16_log_read()
+{
+    // 1. Without a history the capability is absent and reads are refused.
+    {
+        Core core;
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        CHECK(!api.has_capability("log_read"));
+        LogCapture capture;
+        uint64_t last = 7;
+        CHECK(api.read_log(3, capture_log_line, &capture, &last) == VISE_ERR_UNAVAILABLE);
+        CHECK(last == 3u && capture.lines.empty());
+        CHECK(api.read_log(0, nullptr, nullptr, &last) == VISE_ERR_INVALID_ARG);
+    }
+
+    // 2. Every line the host writes is readable in order, from any plugin, and
+    //    lines logged inside the callback arrive on the next read.
+    {
+        vise::core::LogHistory history;
+        HistorySink sink{&history};
+        Core core(&HistorySink::write, &sink);
+        core.set_log_history(&history);
+        core.log(VISE_LOG_INFO, "core booted");
+
+        LogCapture capture;
+        log_capture_target = &capture;
+        Core::Plugin reader(core);
+        CHECK(reader.start(init_log_reader) == VISE_OK);
+        CHECK(capture.lines.size() == 1u && capture.lines[0] == "core booted");
+        CHECK(capture.sequences[0] == 1u && capture.levels[0] == VISE_LOG_INFO);
+
+        Core::Plugin other(core);
+        CHECK(other.start(init_second) == VISE_OK);
+        const vise::Host api(capture.host);
+        CHECK(api.has_capability("log_read"));
+        vise::Host(second_api).log(VISE_LOG_ERROR, "second failed");
+        core.log(VISE_LOG_DEBUG, "");
+
+        const auto* reader_host = capture.host;
+        capture = LogCapture{};
+        capture.host = reader_host;
+        capture.log_from_callback = true;
+        uint64_t last = 0;
+        CHECK(api.read_log(1, capture_log_line, &capture, &last) == VISE_OK);
+        CHECK(last == 3u);
+        CHECK(capture.lines.size() == 2u);
+        CHECK(capture.lines[0] == "second failed" && capture.levels[0] == VISE_LOG_ERROR);
+        CHECK(capture.lines[1].empty() && capture.levels[1] == VISE_LOG_DEBUG);
+        CHECK(capture.sequences[0] == 2u && capture.sequences[1] == 3u);
+
+        capture.lines.clear();
+        CHECK(api.read_log(last, capture_log_line, &capture, &last) == VISE_OK);
+        CHECK(last == 4u && capture.lines.size() == 1u);
+        CHECK(capture.lines[0] == "logged from read callback");
+
+        capture.lines.clear();
+        CHECK(api.read_log(last, capture_log_line, &capture, &last) == VISE_OK);
+        CHECK(last == 4u && capture.lines.empty());
+        // A cursor past the newest line is returned unchanged.
+        CHECK(api.read_log(99, capture_log_line, &capture, &last) == VISE_OK);
+        CHECK(last == 99u && capture.lines.empty());
+
+        reader.stop();
+        CHECK(api.read_log(0, capture_log_line, &capture, &last) == VISE_ERR_UNAVAILABLE);
+        CHECK(vise::Host(second_api).read_log(0, capture_log_line, &capture, &last) == VISE_OK);
+        // The history cannot change while plugins exist: one may be reading it.
+        CHECK(!core.set_log_history(nullptr));
+        CHECK(vise::Host(second_api).has_capability("log_read"));
+        log_capture_target = nullptr;
+    }
+    {
+        vise::core::LogHistory history;
+        Core core(nullptr, nullptr);
+        CHECK(core.set_log_history(&history));
+        {
+            Core::Plugin plugin(core);
+            CHECK(!core.set_log_history(nullptr) && core.log_history() == &history);
+        }
+        CHECK(core.set_log_history(nullptr) && core.log_history() == nullptr);
+    }
+
+    // Multi-line messages are stored one line each; a trailing newline and the
+    // carriage return of CRLF are dropped, and each line gets the byte limit.
+    {
+        vise::core::LogHistory history;
+        CHECK(history.append(VISE_LOG_WARN, "dump:\r\n  a\n\n  b\n") == 4u);
+        CHECK(history.append(VISE_LOG_INFO, "") == 5u);
+        std::string tall(vise::core::LogHistory::max_line_bytes + 5u, 'x');
+        tall += "\nend";
+        CHECK(history.append(VISE_LOG_INFO, tall) == 7u);
+        LogCapture capture;
+        CHECK(history.read(0, capture_log_line, &capture) == 7u);
+        CHECK((capture.lines == std::vector<std::string>{"dump:", "  a", "", "  b", "",
+                                                         std::string(vise::core::LogHistory::max_line_bytes, 'x'),
+                                                         "end"}));
+        CHECK(capture.levels[0] == VISE_LOG_WARN && capture.levels[3] == VISE_LOG_WARN);
+    }
+
+    // 3. The history keeps the newest lines, so a slow reader sees a gap, and
+    //    long lines are cut on a UTF-8 boundary.
+    {
+        vise::core::LogHistory history;
+        constexpr std::size_t total = vise::core::LogHistory::capacity + 10u;
+        for (std::size_t i = 1; i <= total; ++i)
+            CHECK(history.append(VISE_LOG_INFO, "line " + std::to_string(i)) == i);
+        LogCapture capture;
+        CHECK(history.read(0, capture_log_line, &capture) == total);
+        CHECK(capture.lines.size() == vise::core::LogHistory::capacity);
+        CHECK(capture.sequences.front() == 11u && capture.lines.front() == "line 11");
+        CHECK(capture.lines.back() == "line " + std::to_string(total));
+
+        std::string long_line(vise::core::LogHistory::max_line_bytes - 1u, 'a');
+        long_line += "\xC3\xA9tail"; // e-acute straddles the limit
+        CHECK(history.append(VISE_LOG_WARN, long_line) == total + 1u);
+        capture = LogCapture{};
+        CHECK(history.read(total, capture_log_line, &capture) == total + 1u);
+        CHECK(capture.lines.size() == 1u);
+        CHECK(capture.lines[0] == std::string(vise::core::LogHistory::max_line_bytes - 1u, 'a'));
+
+        std::string exact(vise::core::LogHistory::max_line_bytes - 2u, 'b');
+        exact += "\xC3\xA9more";
+        CHECK(history.append(VISE_LOG_WARN, exact) == total + 2u);
+        capture = LogCapture{};
+        CHECK(history.read(total + 1u, capture_log_line, &capture) == total + 2u);
+        CHECK(capture.lines.size() == 1u &&
+              capture.lines[0].size() == vise::core::LogHistory::max_line_bytes);
+    }
+
+    // 4. Concurrent writers never lose or reorder sequences.
+    {
+        vise::core::LogHistory history;
+        std::vector<std::thread> writers;
+        for (int t = 0; t < 4; ++t) {
+            writers.emplace_back([&history] {
+                for (int i = 0; i < 100; ++i)
+                    history.append(VISE_LOG_TRACE, "x");
+            });
+        }
+        for (auto& writer : writers)
+            writer.join();
+        LogCapture capture;
+        CHECK(history.read(0, capture_log_line, &capture) == 400u);
+        CHECK(capture.sequences.size() == 400u);
+        for (std::size_t i = 0; i < capture.sequences.size(); ++i)
+            CHECK(capture.sequences[i] == i + 1u);
+    }
+    return true;
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -2530,9 +2724,13 @@ int main(int argc, char** argv)
     if (scenario == "pause_menu_abi")
         return abi_15_pause_menu() ? 0 : 1;
 
+    if (scenario == "log_read_abi")
+        return abi_16_log_read() ? 0 : 1;
+
     std::fputs(
         "Expected registration, dispatch, lifecycle, shutdown, deferred_stop, diagnostics, "
-        "ui_overlay, natives_abi, events_abi, sdk_14, callback_drain, or pause_menu_abi\n",
+        "ui_overlay, natives_abi, events_abi, sdk_14, callback_drain, pause_menu_abi, or "
+        "log_read_abi\n",
         stderr);
     return 2;
 }

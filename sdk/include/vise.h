@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 6
+#define VISE_ABI_MINOR 7
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -69,6 +69,21 @@ typedef enum vise_log_level {
     VISE_LOG_WARN = 3,
     VISE_LOG_ERROR = 4
 } vise_log_level_t;
+
+/* Host log history (ABI 1.7). The host keeps the most recent
+ * VISE_LOG_HISTORY_LINES lines it wrote to its log, each cut to at most
+ * VISE_LOG_HISTORY_LINE_BYTES bytes. */
+#define VISE_LOG_HISTORY_LINES      512u
+#define VISE_LOG_HISTORY_LINE_BYTES 2048u
+
+/* Receives one stored host log line from read_log (ABI 1.7). sequence starts
+ * at 1 and grows by one per line. message is a borrowed UTF-8 view without
+ * the level prefix or line break, valid only for this call. */
+typedef void (VISE_CALL *vise_log_line_fn)(
+    void *user,
+    uint64_t sequence,
+    vise_log_level_t level,
+    vise_str_view_t message);
 
 /* dt_seconds is the time since the previous tick delivered to this callback. */
 typedef void (VISE_CALL *vise_tick_fn)(void *user, double dt_seconds);
@@ -490,6 +505,24 @@ typedef struct vise_host_api_v1 {
     vise_status_t (VISE_CALL *unregister_hook)(
         void *ctx,
         vise_handle_t handle);
+
+    /* --- Appended in ABI 1.7 --- */
+
+    /* Read host log lines newer than after_sequence, oldest first ("log_read"
+     * capability). Covers every line the host writes to vise.log, from the
+     * core and from every plugin. fn runs synchronously on the calling thread,
+     * outside host locks; lines it logs arrive on a later call. Pass 0 to read
+     * all stored lines. *out_last_sequence receives the sequence of the last
+     * line delivered, or after_sequence when nothing newer is stored; pass it
+     * back on the next call. A gap between after_sequence and the first line
+     * delivered means older lines left the history before they were read.
+     * Safe from any thread, including init. */
+    vise_status_t (VISE_CALL *read_log)(
+        void *ctx,
+        uint64_t after_sequence,
+        vise_log_line_fn fn,
+        void *user,
+        uint64_t *out_last_sequence);
 } vise_host_api_v1;
 
 typedef struct vise_plugin_info_v1 {

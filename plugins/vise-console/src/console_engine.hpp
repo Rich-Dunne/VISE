@@ -2,6 +2,7 @@
 
 #include <vise.hpp>
 
+#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -55,6 +56,10 @@ public:
     std::string navigate(int direction, const std::string& current);
     void scroll(int lines);
     std::vector<std::string> visible(size_t rows = 256) const;
+    // Shows one host log line as "[LEVEL] text". Any thread; not written to vise_console.log.
+    void log(vise_log_level_t level, std::string_view message);
+    void show_log(bool on) { show_log_ = on; }
+    bool showing_log() const { return show_log_; }
 
 private:
     using Value = std::variant<uint64_t, float, std::string, Vec3, NativeHandle>;
@@ -64,6 +69,7 @@ private:
     void execute(const std::string& line);
     void peek(const std::vector<std::string>& words);
     void print(const std::string& text);
+    void append(std::string text);
 
     Invoke invoke_;
     Reader read_;
@@ -77,6 +83,7 @@ private:
     std::deque<std::string> queue_, history_, output_;
     std::string draft_;
     size_t index_ = 0, offset_ = 0, limit_;
+    std::atomic<bool> show_log_{true};
 };
 
 } // namespace vise::console

@@ -11,7 +11,7 @@ _Static_assert(sizeof(vise_draw_api_v1) == 64, "x64 draw api layout");
 _Static_assert(sizeof(vise_pause_command_v1) == 32, "x64 pause command layout");
 _Static_assert(sizeof(vise_pause_entry_desc_v1) == 48, "x64 pause entry desc layout");
 _Static_assert(sizeof(vise_hook_desc_v1) == 48, "x64 hook desc layout");
-_Static_assert(sizeof(vise_host_api_v1) == 232, "x64 host table layout");
+_Static_assert(sizeof(vise_host_api_v1) == 240, "x64 host table layout");
 _Static_assert(offsetof(vise_host_api_v1, ctx) == 8, "x64 context offset");
 _Static_assert(offsetof(vise_host_api_v1, unregister_ui) == 56, "x64 ABI 1.0 final function offset");
 _Static_assert(offsetof(vise_host_api_v1, invoke_native) == 64, "x64 ABI 1.1 invoke_native offset");
@@ -34,6 +34,7 @@ _Static_assert(offsetof(vise_host_api_v1, set_pause_page_active) == 200, "x64 AB
 _Static_assert(offsetof(vise_host_api_v1, return_to_pause_entry) == 208, "x64 ABI 1.5 return_to_pause_entry offset");
 _Static_assert(offsetof(vise_host_api_v1, register_hook) == 216, "x64 ABI 1.6 register_hook offset");
 _Static_assert(offsetof(vise_host_api_v1, unregister_hook) == 224, "x64 ABI 1.6 unregister_hook offset");
+_Static_assert(offsetof(vise_host_api_v1, read_log) == 232, "x64 ABI 1.7 read_log offset");
 _Static_assert(sizeof(vise_plugin_info_v1) == 56, "x64 plugin info layout");
 #endif
 

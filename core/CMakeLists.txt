@@ -7,6 +7,7 @@ add_library(vise_offline_core STATIC
     src/fiber_scheduler.cpp
     src/game_files.cpp
     src/kit_atlas.cpp
+    src/log_history.cpp
     src/map_shapes.cpp
     src/swf_raster.cpp
     src/game_ui.cpp

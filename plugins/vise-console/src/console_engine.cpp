@@ -285,12 +285,30 @@ void Engine::print(const std::string& text)
 {
     if (log_.is_open())
         log_ << text << '\n';
+    append(text);
+}
+
+void Engine::append(std::string text)
+{
     std::lock_guard lock(mutex_);
-    output_.push_back(text);
+    output_.push_back(std::move(text));
     if (output_.size() > limit_)
         output_.pop_front();
     if (offset_)
         offset_ = std::min(offset_ + 1, output_.size() - 1);
+}
+
+void Engine::log(vise_log_level_t level, std::string_view message)
+{
+    if (!show_log_)
+        return;
+    static constexpr std::string_view labels[] = {"[TRACE] ", "[DEBUG] ", "[INFO] ", "[WARN] ", "[ERROR] "};
+    const auto index = static_cast<size_t>(level);
+    std::string text(index < std::size(labels) ? labels[index] : "[LOG] "sv);
+    text.reserve(text.size() + message.size());
+    for (const char c : message)
+        text += c == '\t' ? ' ' : (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) ? '?' : c;
+    append(std::move(text));
 }
 
 std::string Engine::navigate(int direction, const std::string& current)
@@ -466,6 +484,14 @@ void Engine::execute(const std::string& line)
         print("NAME | NS::NAME | 0x<16 hex>  [me veh pos $last number true \"text\" vec3(x,y,z)]");
         print("joaat(\"text\")  mm3(\"text\")  out:int  out:float  out:vec3");
         print("find query   hash text   peek address|module+rva [bytes]   set name = expr   vars   history   clear");
+        print("log [on|off]   show or hide vise.log lines");
+    } else if (cmd == "LOG") {
+        const auto mode = upper(rest);
+        if (mode == "ON" || mode == "OFF")
+            show_log(mode == "ON");
+        else if (!mode.empty())
+            throw Error("log [on|off]");
+        print(std::string("= vise.log lines ") + (showing_log() ? "shown" : "hidden"));
     } else if (cmd == "CLEAR") {
         std::lock_guard lock(mutex_);
         output_.clear();

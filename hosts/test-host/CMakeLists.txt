@@ -11,7 +11,7 @@ if(BUILD_TESTING)
     target_link_libraries(vise_offline_core_tests PRIVATE vise::offline_core)
     vise_offline_warnings(vise_offline_core_tests)
 
-    foreach(scenario IN ITEMS registration dispatch lifecycle shutdown deferred_stop diagnostics ui_overlay natives_abi events_abi sdk_14 callback_drain pause_menu_abi)
+    foreach(scenario IN ITEMS registration dispatch lifecycle shutdown deferred_stop diagnostics ui_overlay natives_abi events_abi sdk_14 callback_drain pause_menu_abi log_read_abi)
         add_test(NAME vise.offline.core.${scenario}
                  COMMAND vise_offline_core_tests ${scenario})
         set_tests_properties(vise.offline.core.${scenario} PROPERTIES TIMEOUT 15)
