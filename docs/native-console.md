@@ -41,6 +41,21 @@ Check the native signature before calling. The limit is 32 slots. Scarlett
 entity handles occupy two slots. Incorrect types, counts or pointer lifetimes
 can crash the game or change game state.
 
+## Host log
+
+The console also shows what VISE writes to `vise.log`: lines from the core,
+from every plugin and from Luau `vise.log` calls, colored by level (`[ERROR]` red,
+`[WARN]` amber, `[INFO]` blue, `[DEBUG]` and `[TRACE]` dim). Lines arrive while
+the console is closed, so opening it shows recent activity, including startup.
+`log off` hides new lines, `log on` shows them again and `log` reports the
+current state. Host lines share the output limit with command results and are
+not copied into `vise_console.log`.
+
+On an ABI 1.7 host the console reads lines in-process through `read_log`.
+Older hosts have no `read_log`, so the console follows `vise.log` beside the
+`plugins/` directory instead, checking four times a second and starting with
+the last 16 KB.
+
 ## Inspection and settings
 
 - `peek 0x140000000 32` or `peek module+0x1000 16` dumps readable memory in hex
@@ -50,10 +65,12 @@ can crash the game or change game state.
   list commands and clear scrollback respectively.
 - Optional `plugins/vise-console.ini` defaults follow. Set `log_calls=0` to stop
   appending commands, results and dumps to `vise_console.log` beside the
-  `plugins/` directory. The output limit is 1–256 lines.
+  `plugins/` directory. Set `show_log=0` to start with host log lines hidden.
+  The output limit is 1–256 lines.
 
 ```ini
 toggle_vk=0xC0
 log_calls=1
+show_log=1
 max_output_lines=256
 ```

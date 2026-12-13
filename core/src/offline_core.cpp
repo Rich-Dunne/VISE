@@ -361,6 +361,21 @@ const vise::core::NativeRegistry* Core::native_registry() const noexcept
     return native_registry_;
 }
 
+bool Core::set_log_history(const vise::core::LogHistory* history) noexcept
+{
+    // A plugin thread may be inside read_log with the old pointer, so the history
+    // only changes while no plugin exists.
+    if (plugin_objects_.load(std::memory_order_acquire) != 0u)
+        return false;
+    log_history_.store(history, std::memory_order_release);
+    return true;
+}
+
+const vise::core::LogHistory* Core::log_history() const noexcept
+{
+    return log_history_.load(std::memory_order_acquire);
+}
+
 bool Core::natives_enabled() const noexcept
 {
     return native_registry_ != nullptr;
@@ -1864,13 +1879,15 @@ Core::Plugin::Plugin(Core& core) noexcept
            register_hud, unregister_hud, register_key, unregister_key,
            register_pause_entry, unregister_pause_entry,
            set_pause_page_active, return_to_pause_entry,
-           register_hook, unregister_hook}
+           register_hook, unregister_hook, read_log}
 {
+    core_.plugin_objects_.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 Core::Plugin::~Plugin()
 {
     stop();
+    core_.plugin_objects_.fetch_sub(1u, std::memory_order_acq_rel);
 }
 
 vise_status_t Core::Plugin::start(vise_plugin_entry_fn entry,
@@ -2110,7 +2127,28 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image") ||
                       (plugin.core_.pause_menu_enabled() && capability == "pause_menu") ||
-                      (plugin.core_.hooks_enabled() && capability == "hooks"));
+                      (plugin.core_.hooks_enabled() && capability == "hooks") ||
+                      (plugin.core_.log_history() != nullptr && capability == "log_read"));
+    return VISE_OK;
+}
+
+vise_status_t VISE_CALL Core::Plugin::read_log(void* ctx, uint64_t after_sequence,
+                                               vise_log_line_fn callback, void* user,
+                                               uint64_t* out_last_sequence) noexcept
+{
+    if (out_last_sequence)
+        *out_last_sequence = after_sequence;
+    if (!ctx || !callback)
+        return VISE_ERR_INVALID_ARG;
+    const auto& plugin = *static_cast<Plugin*>(ctx);
+    if (plugin.state_ == State::stopped)
+        return VISE_ERR_UNAVAILABLE;
+    const auto* history = plugin.core_.log_history();
+    if (!history)
+        return VISE_ERR_UNAVAILABLE;
+    const uint64_t last = history->read(after_sequence, callback, user);
+    if (out_last_sequence)
+        *out_last_sequence = last;
     return VISE_OK;
 }
 

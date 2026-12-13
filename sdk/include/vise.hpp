@@ -522,6 +522,17 @@ public:
         return api_->unregister_hook(api_->ctx, handle);
     }
 
+    /* ABI 1.7: deliver stored host log lines newer than after_sequence to fn.
+     * VISE_ERR_NOT_SUPPORTED on hosts older than 1.7. */
+    vise_status_t read_log(uint64_t after_sequence, vise_log_line_fn fn, void *user,
+                           uint64_t *out_last_sequence) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, read_log), sizeof(api_->read_log)) ||
+            !api_->read_log)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->read_log(api_->ctx, after_sequence, fn, user, out_last_sequence);
+    }
+
 private:
     [[nodiscard]] bool has_slot(std::size_t offset, std::size_t slot_size) const noexcept
     {

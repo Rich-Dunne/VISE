@@ -15,6 +15,7 @@
 #include <vise/vehicle_create.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/jump_hook.hpp>
+#include <vise/log_history.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/native_tracer.hpp>
 #include "hook_memory.hpp"
@@ -3508,6 +3509,8 @@ private:
 
     void log(vise_log_level_t level, std::string_view message)
     {
+        // Keep the history even when vise.log cannot be opened (ABI 1.7 read_log).
+        (void)log_history_.append(level, message);
         std::lock_guard<std::mutex> lock(log_mutex_);
         if (!log_stream_.is_open())
             return;
@@ -5091,6 +5094,7 @@ private:
                 std::string("game ui surfaces: ") + g_game_ui.status_text.data());
 
             vise::offline::Core core(&CoreRuntime::plugin_log_sink, this, config.enable_overlay);
+            (void)core.set_log_history(&log_history_); // Before any plugin loads.
             core.set_target_image(matched_base, match->identity.image_size,
                                   match->identity.coff_timestamp, matched_profile->build);
             // This core runs inside the game it matched, so plugins may hook it.
@@ -5687,6 +5691,7 @@ private:
     }
 
     std::mutex lifecycle_mutex_;
+    vise::core::LogHistory log_history_;
     std::mutex log_mutex_;
     std::ofstream log_stream_;
     std::atomic<int32_t> min_log_level_{static_cast<int32_t>(VISE_LOG_INFO)};

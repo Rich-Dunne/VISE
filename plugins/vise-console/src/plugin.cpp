@@ -1,8 +1,11 @@
 #include "console_engine.hpp"
+#include "log_file.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <optional>
+#include <utility>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -13,12 +16,19 @@
 namespace {
 namespace fs = std::filesystem;
 using vise::console::Engine;
+using vise::console::LogFile;
 
 struct Settings {
     uint32_t toggle = 0xC0;
     bool log = true;
+    bool show_log = true;
     size_t lines = 256;
 };
+
+bool enabled(const std::string& value)
+{
+    return value != "0" && value != "false" && value != "off";
+}
 
 fs::path pluginDirectory()
 {
@@ -48,7 +58,11 @@ Settings settings(const fs::path& file)
             continue;
         const auto key = line.substr(0, pos), value = line.substr(pos + 1);
         if (key == "log_calls") {
-            config.log = value != "0" && value != "false" && value != "off";
+            config.log = enabled(value);
+            continue;
+        }
+        if (key == "show_log") {
+            config.show_log = enabled(value);
             continue;
         }
         try {
@@ -142,12 +156,36 @@ struct State {
     bool open = false;
     std::string input;
     vise::console::Completion completion;
+    uint64_t log_sequence = 0;
+    bool host_log = false;
+    std::optional<LogFile> log_file;
+    double log_poll = 0;
 
     State(vise::Host api, Settings prefs)
         : host(api), config(prefs), engine([api](uint64_t hash, vise::NativeCall& args) {
               return api.invoke_native(hash, args);
           }, readMemory, moduleBase, prefs.lines)
     {
+        engine.show_log(prefs.show_log);
+    }
+
+    static void VISE_CALL onLogLine(void* user, uint64_t, vise_log_level_t level,
+                                    vise_str_view_t message)
+    {
+        static_cast<Engine*>(user)->log(level, std::string_view(message.data, message.len));
+    }
+
+    // Script thread only. Lines are read while hidden so "log on" starts from now.
+    void pollLog(double dt)
+    {
+        if (host_log) {
+            (void)host.read_log(log_sequence, onLogLine, &engine, &log_sequence);
+        } else if (log_file && (log_poll += dt) >= 0.25) {
+            log_poll = 0;
+            log_file->poll([this](vise_log_level_t level, std::string_view text) {
+                engine.log(level, text);
+            });
+        }
     }
 
     void edit(std::string text)
@@ -243,9 +281,10 @@ void disableGameControlsWhileOpen(const vise::Host& host)
     }
 }
 
-void VISE_CALL onTick(void*, double) try
+void VISE_CALL onTick(void*, double dt) try
 {
     if (auto state = current()) {
+        state->pollLog(dt);
         bool is_open = false;
         {
             std::lock_guard lock(state->editor);
@@ -315,6 +354,18 @@ void VISE_CALL onHud(void*, const vise_draw_api_v1* d) try
     struct Color { float r, g, b; };
     constexpr Color mint{0.29f, 0.93f, 0.8f}, white{0.91f, 0.94f, 1.0f};
     constexpr Color gray{0.63f, 0.71f, 0.84f}, red{1, 0.44f, 0.53f};
+    constexpr Color amber{1, 0.78f, 0.38f}, blue{0.55f, 0.75f, 1}, dim{0.47f, 0.53f, 0.63f};
+    auto color = [&](std::string_view line) {
+        if (line.starts_with("[ERROR] ") || line.starts_with('!'))
+            return red;
+        if (line.starts_with("[WARN] "))
+            return amber;
+        if (line.starts_with("[INFO] "))
+            return blue;
+        if (line.starts_with("[DEBUG] ") || line.starts_with("[TRACE] "))
+            return dim;
+        return line.starts_with('>') ? gray : line.starts_with('=') ? mint : white;
+    };
     auto text = [d](float x, float y, std::string_view str, Color c, int align = VISE_TEXT_ALIGN_LEFT) {
         d->draw_text(d->ctx, x, y, vise::view(str), 1.0f, c.r, c.g, c.b, 1, align);
     };
@@ -333,8 +384,7 @@ void VISE_CALL onHud(void*, const vise_draw_api_v1* d) try
     if (lines.empty())
         text(16, y, "Type help for commands    /    Tab completes names    /    Esc closes", gray);
     for (auto it = lines.rbegin(); it != lines.rend(); ++it, y -= 19)
-        text(16, y, *it, it->starts_with('!') ? red : it->starts_with('>') ? gray :
-                         it->starts_with('=') ? mint : white);
+        text(16, y, *it, color(*it));
     d->draw_rect(d->ctx, 0, h - 32, w, 32, .07f, .09f, .14f, 1, 0);
     d->draw_rect(d->ctx, 0, h - 2, w, 2, mint.r, mint.g, mint.b, 1, 0);
     text(16, h - 25, ">", mint);
@@ -375,6 +425,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) try
         api.log(VISE_LOG_WARN, "vise-console: missing native map, raw hashes available");
     if (s->config.log && !s->engine.open_log(root / "vise_console.log"))
         api.log(VISE_LOG_WARN, "vise-console: cannot open vise_console.log");
+    s->host_log = api.has_capability("log_read");
+    if (!s->host_log)
+        s->log_file.emplace(root / "vise.log");
     {
         std::lock_guard lock(lifecycle);
         if (active)

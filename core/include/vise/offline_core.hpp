@@ -4,6 +4,7 @@
 #include <vise/entry_hook.hpp>
 #include <vise/fault_guard.hpp>
 #include <vise/fiber_scheduler.hpp>
+#include <vise/log_history.hpp>
 #include <vise/native_registry.hpp>
 
 #include <array>
@@ -111,6 +112,14 @@ public:
     void set_native_registry(const vise::core::NativeRegistry* registry) noexcept;
     const vise::core::NativeRegistry* native_registry() const noexcept;
     bool natives_enabled() const noexcept;
+
+    // Host log history exposed via ABI 1.7 ("log_read" capability, host->read_log).
+    // Plugins may call read_log from any thread while they run, so set the history
+    // before loading plugins and keep it alive and unchanged until every plugin has
+    // been shut down (Core destroyed). Replacing or clearing it while plugins run is
+    // not supported: set_log_history ignores the call then and returns false.
+    bool set_log_history(const vise::core::LogHistory* history) noexcept;
+    const vise::core::LogHistory* log_history() const noexcept;
 
     // Menu/UI input capture state exposed via ABI 1.2 (host->is_menu_open).
     void set_menu_open(bool open) noexcept;
@@ -230,6 +239,8 @@ public:
         static vise_status_t VISE_CALL register_hook(void*, const vise_hook_desc_v1*,
                                                      vise_handle_t*) noexcept;
         static vise_status_t VISE_CALL unregister_hook(void*, vise_handle_t) noexcept;
+        static vise_status_t VISE_CALL read_log(void*, uint64_t, vise_log_line_fn, void*,
+                                                uint64_t*) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -438,6 +449,8 @@ private:
     LogSink sink_;
     void* log_context_;
     const vise::core::NativeRegistry* native_registry_ = nullptr;
+    std::atomic<const vise::core::LogHistory*> log_history_{nullptr};
+    std::atomic<std::size_t> plugin_objects_{0}; // Live Plugin objects; see set_log_history.
     bool overlay_enabled_ = false;
     bool lifecycle_active_ = false;
     bool dispatching_ = false;
